@@ -249,6 +249,7 @@ Get-Content "C:\Program Files\CyberSentinel\service.log" -Wait -Tail 50
 - Review logs for excessive errors or retries
 - Ensure server is responding properly
 
+
 ## 🤝 Contributing
 
 Contributions are welcome! Please follow these steps:

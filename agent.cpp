@@ -46,6 +46,9 @@
 #include <initguid.h>
 #include <cfgmgr32.h>
 #include <winioctl.h>
+#include <shellapi.h>
+
+#pragma comment(lib, "shell32.lib")
 
 #pragma comment(lib, "cfgmgr32.lib")
 
@@ -482,22 +485,26 @@ DEFINE_GUID(GUID_DEVINTERFACE_USB_DEVICE, 0xA5DCBF10L, 0x6530, 0x11D2, 0x90, 0x1
             }
         }
         
-        void Log(const std::string& level, const std::string& message) {
-            std::lock_guard<std::mutex> lock(logMutex);
-            
-            std::string timestamp = GetCurrentTimestampISO();
-            std::string logMsg = timestamp + " - CyberSentinelAgent - " + level + " - " + message;
-            
-            std::cout << logMsg << std::endl;
-            
-            if (logFile.is_open()) {
-                logFile << logMsg << std::endl;
-                logFile.flush();
-            }
-            
-            // Check if log rotation is needed
-            CheckAndRotateLog();
-        }
+void Log(const std::string& level, const std::string& message) {
+    std::lock_guard<std::mutex> lock(logMutex);
+    
+    std::string timestamp = GetCurrentTimestampISO();
+    std::string logMsg = timestamp + " - CyberSentinelAgent - " + level + " - " + message;
+    
+    // Only output to console if window is visible (not in background mode)
+    HWND consoleWindow = GetConsoleWindow();
+    if (consoleWindow != NULL && IsWindowVisible(consoleWindow)) {
+        std::cout << logMsg << std::endl;
+    }
+    
+    if (logFile.is_open()) {
+        logFile << logMsg << std::endl;
+        logFile.flush();
+    }
+    
+    // Check if log rotation is needed
+    CheckAndRotateLog();
+}
     };
  
  // ==================== Configuration ====================
@@ -1343,6 +1350,7 @@ static ClassificationResult Classify(const std::string& content,
     std::set<std::string> quarantinedUSBFiles;
     std::vector<USBFileTransferPolicy> usbTransferPolicies;
     std::mutex usbTransferMutex;
+    std::atomic<bool> usbBlockingActive{false};  // Track if USB blocking is currently active
 
      static DLPAgent* s_instance;
     
@@ -1469,9 +1477,10 @@ static ClassificationResult Classify(const std::string& content,
          }
          
 // BLOCK ACTION
-if (shouldBlock) {
+// BLOCK ACTION - only if blocking is currently active
+if (shouldBlock && usbBlockingActive.load()) {
     logger.Warning("============================================================");
-    logger.Warning("  🚫 USB DEVICE BLOCKED BY POLICY!");
+    logger.Warning(" USB DEVICE BLOCKED BY POLICY!");
     logger.Warning("============================================================");
     logger.Warning("  Device: " + betterDeviceName);
     logger.Warning("  Policy: " + matchedPolicyName);
@@ -1578,11 +1587,19 @@ if (shouldBlock) {
     
     SendEvent(json.Build());
     return;
-}
-         
-         // ALERT or LOG ACTION
-         HandleUsbEvent(betterDeviceName, deviceId, "connect");
-     }
+} else if (shouldBlock && !usbBlockingActive.load()) {
+    logger.Warning("============================================================");
+    logger.Warning(" USB BLOCKING POLICY EXISTS BUT IS NOT ACTIVE");
+    logger.Warning("============================================================");
+    logger.Warning("  Device: " + betterDeviceName);
+    logger.Warning("  Policy found but action changed to: " + policyAction);
+    logger.Warning("  Device will be allowed (alert/log mode)");
+    logger.Warning("============================================================");
+    
+    // Treat as alert instead
+    HandleUsbEvent(betterDeviceName, deviceId, "connect");
+    return;
+} }
      
      bool BlockUSBStorageViaRegistry(bool block) {
         HKEY hKey;
@@ -2374,10 +2391,54 @@ void SendUSBTransferEvent(const std::string& relativePath, const std::string& us
                  ParsePolicyArray(bundleJson, "clipboard_monitoring", clipboardPolicies, tempHasClipboardPolicies);
                  hasClipboardPolicies.store(tempHasClipboardPolicies);
                  
-                 // Parse usb_device_monitoring policies
-                 bool tempHasUsbDevicePolicies = hasUsbDevicePolicies.load();
-                 ParsePolicyArray(bundleJson, "usb_device_monitoring", usbPolicies, tempHasUsbDevicePolicies);
-                 hasUsbDevicePolicies.store(tempHasUsbDevicePolicies);
+// Parse usb_device_monitoring policies
+bool tempHasUsbDevicePolicies = hasUsbDevicePolicies.load();
+bool previousUsbBlocking = usbBlockingActive.load();  // Store previous state
+bool newUsbBlocking = false;  // Track if any policy requires blocking
+
+ParsePolicyArray(bundleJson, "usb_device_monitoring", usbPolicies, tempHasUsbDevicePolicies);
+hasUsbDevicePolicies.store(tempHasUsbDevicePolicies);
+
+// Check if any USB policy has blocking enabled
+if (tempHasUsbDevicePolicies) {
+    for (const auto& policy : usbPolicies) {
+        if (!policy.enabled) continue;
+        
+        // Check if policy has blocking action for connect events
+        for (const auto& evt : policy.monitoredEvents) {
+            if ((evt == "usb_connect" || evt == "all" || evt == "*") && 
+                policy.action == "block") {
+                newUsbBlocking = true;
+                break;
+            }
+        }
+        if (newUsbBlocking) break;
+    }
+}
+
+// Detect state change: blocking was active but now should be disabled
+if (previousUsbBlocking && !newUsbBlocking) {
+    logger.Warning("============================================================");
+    logger.Warning("  USB BLOCKING POLICY REMOVED OR CHANGED TO NON-BLOCKING");
+    logger.Warning("============================================================");
+    logger.Warning("  Restoring USB device access...");
+    
+    // Re-enable USB devices
+    EnableAllUSBStorageDevices();
+    BlockUSBStorageViaRegistry(false);
+    
+    logger.Warning("  âœ… USB storage access restored");
+    logger.Warning("============================================================");
+}
+
+// Update blocking state
+usbBlockingActive.store(newUsbBlocking);
+
+if (newUsbBlocking) {
+    logger.Info("  âš ï¸  USB blocking policy is ACTIVE");
+} else if (tempHasUsbDevicePolicies) {
+    logger.Info("  âœ… USB monitoring active (alert/log mode only)");
+}
                  
                 // Parse usb_file_transfer_monitoring policies
                 std::vector<PolicyRule> transferPolicyRules;
@@ -2412,6 +2473,21 @@ void SendUSBTransferEvent(const std::string& relativePath, const std::string& us
                     }
                 }
 
+                // If NO USB policies exist anymore, restore USB access
+if (!tempHasUsbDevicePolicies && previousUsbBlocking) {
+    logger.Warning("============================================================");
+    logger.Warning("  ALL USB POLICIES DISABLED/REMOVED");
+    logger.Warning("============================================================");
+    logger.Warning("  Restoring full USB device access...");
+    
+    EnableAllUSBStorageDevices();
+    BlockUSBStorageViaRegistry(false);
+    
+    logger.Warning(" USB storage fully restored");
+    logger.Warning("============================================================");
+    
+    usbBlockingActive.store(false);
+}
                 // Initialize USB file tracking if policies exist
                 if (tempHasUsbTransferPolicies) {
                     InitializeUSBFileTracking();
@@ -5699,11 +5775,72 @@ void HandleUSBFileTransferQuarantineNoTimestamp(const std::string& fileName, con
      }
      return FALSE;
  }
+
+ // ==================== Background Mode Helper ====================
+
+bool ShouldRunInBackground(int argc, char* argv[]) {
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        std::transform(arg.begin(), arg.end(), arg.begin(), ::tolower);
+        
+        if (arg == "-background" || arg == "--background" || arg == "-bg" || arg == "--bg" || arg == "bg") {
+            return true;
+        }
+    }
+    return false;
+}
+
+void HideConsoleWindow() {
+    HWND consoleWindow = GetConsoleWindow();
+    if (consoleWindow != NULL) {
+        ShowWindow(consoleWindow, SW_HIDE);
+    }
+}
+
+void ShowUsage() {
+    std::cout << "Usage: cybersentinel_agent.exe [OPTIONS]\n\n";
+    std::cout << "Options:\n";
+    std::cout << "  -background, --background, -bg, --bg, bg\n";
+    std::cout << "                        Run agent in background mode (no console output)\n";
+    std::cout << "  -h, --help            Show this help message\n\n";
+    std::cout << "Examples:\n";
+    std::cout << "  cybersentinel_agent.exe\n";
+    std::cout << "  cybersentinel_agent.exe -background\n";
+    std::cout << "  cybersentinel_agent.exe --bg\n\n";
+}
  
- int main() {
-    std::cout << "============================================================\n";
-    std::cout << "CyberSentinel DLP - Windows Agent (C++)\n";
-    std::cout << "============================================================\n\n";
+int main(int argc, char* argv[]) {
+    // Check for help flag
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help" || arg == "-?" || arg == "/?") {
+            ShowUsage();
+            return 0;
+        }
+    }
+    
+    // Check if should run in background
+    bool backgroundMode = ShouldRunInBackground(argc, argv);
+    
+    if (backgroundMode) {
+        // Hide console window immediately
+        HideConsoleWindow();
+    } else {
+        // Show startup banner only in foreground mode
+        std::cout << "============================================================\n";
+        std::cout << "CyberSentinel DLP - Windows Agent (C++)\n";
+        std::cout << "============================================================\n\n";
+        
+        // Check for server URL environment variable
+        const char* envUrl = std::getenv("CYBERSENTINEL_SERVER_URL");
+        if (envUrl) {
+            std::cout << "Using server URL from environment: " << envUrl << "\n";
+        } else {
+            std::cout << "Using default server URL: http://192.168.1.63:55000/api/v1\n";
+            std::cout << "To change server URL, set environment variable:\n";
+            std::cout << "  set CYBERSENTINEL_SERVER_URL=http://your-server:port/api/v1\n\n";
+        }
+    }
     
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     
@@ -5711,27 +5848,39 @@ void HandleUSBFileTransferQuarantineNoTimestamp(const std::string& fileName, con
         DLPAgent agent("agent_config.json");
         g_agent = &agent;
         
-        // Display loaded configuration
-        std::cout << "Configuration:\n";
-        std::cout << "  Agent Name: " << agent.GetConfig().agentName << "\n";
-        std::cout << "  Agent ID: " << agent.GetConfig().agentId << "\n";
-        std::cout << "  Server URL: " << agent.GetConfig().serverUrl << "\n";
-        std::cout << "  Heartbeat Interval: " << agent.GetConfig().heartbeatInterval << " seconds\n";
-        std::cout << "  Policy Sync Interval: " << agent.GetConfig().policySyncInterval << " seconds\n\n";
-        std::cout << "To customize configuration, edit agent_config.json\n";
-        std::cout << "Changes will take effect on next restart\n\n";
-        
         SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+        
+        if (backgroundMode) {
+            // In background mode, log startup info to file only
+            Logger bgLogger;
+            bgLogger.Info("============================================================");
+            bgLogger.Info("CyberSentinel DLP Agent started in BACKGROUND MODE");
+            bgLogger.Info("============================================================");
+            bgLogger.Info("Process ID: " + std::to_string(GetCurrentProcessId()));
+            bgLogger.Info("Console window hidden - all output redirected to log file");
+            bgLogger.Info("============================================================");
+        }
         
         agent.Start();
     } catch (const std::exception& e) {
-        std::cerr << "\nFatal error: " << e.what() << std::endl;
-        std::cerr << "\nTroubleshooting:\n";
-        std::cerr << "1. Ensure the CyberSentinel server is running\n";
-        std::cerr << "2. Check network connectivity to the server\n";
-        std::cerr << "3. Verify firewall settings allow connections\n";
-        std::cerr << "4. Check server URL in agent_config.json\n";
-        std::cerr << "5. Make sure agent_config.json is in the same directory as the executable\n";
+        if (backgroundMode) {
+            // Log error to file in background mode
+            Logger bgLogger;
+            bgLogger.Error("Fatal error: " + std::string(e.what()));
+            bgLogger.Error("Troubleshooting:");
+            bgLogger.Error("1. Ensure the CyberSentinel server is running");
+            bgLogger.Error("2. Check network connectivity to the server");
+            bgLogger.Error("3. Verify firewall settings allow connections");
+            bgLogger.Error("4. Check server URL in agent_config.json or environment variable");
+        } else {
+            // Show error in console in foreground mode
+            std::cerr << "\nFatal error: " << e.what() << std::endl;
+            std::cerr << "\nTroubleshooting:\n";
+            std::cerr << "1. Ensure the CyberSentinel server is running\n";
+            std::cerr << "2. Check network connectivity to the server\n";
+            std::cerr << "3. Verify firewall settings allow connections\n";
+            std::cerr << "4. Check server URL in agent_config.json or environment variable\n";
+        }
         CoUninitialize();
         return 1;
     }
